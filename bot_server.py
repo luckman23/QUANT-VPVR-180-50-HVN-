@@ -1,119 +1,272 @@
+import os
 import time
-from dataclasses import dataclass, field
-from fastapi import FastAPI, Request
+from datetime import datetime, timezone
+from typing import Optional
 
-app = FastAPI()
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
-DRY_RUN = True
-INITIAL_CAPITAL = 160.0
-LEVERAGE = 5.0
-SIZE_BUF = 0.8
+app = FastAPI(title="QUANT-VPVR-180-50-HVN Webhook Server")
 
-MAX_CONSECUTIVE_LOSSES = 3
-MAX_DAILY_LOSS_USDT = 8.0
-COOLDOWN_SECONDS = 900 * 2
-MAX_SPREAD_PCT = 0.05
-MAX_TAIL_ATR_RATIO = 2.2
 
-@dataclass
+def env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+# --- 환경변수 기반 설정값 ---
+DRY_RUN: bool = env_bool("DRY_RUN", True)
+WEBHOOK_SECRET: Optional[str] = os.getenv("WEBHOOK_SECRET")  # 설정 시 secret 일치 검증
+
+EQUITY_USDT: float = env_float("EQUITY_USDT", 160.0)
+RISK_PER_TRADE_PCT: float = env_float("RISK_PER_TRADE_PCT", 1.0)  # 계좌 대비 1회 리스크(%)
+MAX_LEVERAGE: float = env_float("MAX_LEVERAGE", 5.0)
+MIN_QTY: float = env_float("MIN_QTY", 0.001)
+
+COOLDOWN_SECONDS: int = env_int("COOLDOWN_SECONDS", 900)  # 15분봉 기준 900초
+MAX_CONSECUTIVE_LOSSES: int = env_int("MAX_CONSECUTIVE_LOSSES", 3)
+MAX_DAILY_LOSS_USDT: float = env_float("MAX_DAILY_LOSS_USDT", 15.0)  # 일일 허용 손실 한도(양수 입력)
+MAX_SPREAD_PCT: float = env_float("MAX_SPREAD_PCT", 0.10)
+MAX_VOLATILITY_PCT: float = env_float("MAX_VOLATILITY_PCT", 4.5)
+MAX_LOGS: int = env_int("MAX_LOGS", 200)
+
+
+class WebhookSignal(BaseModel):
+    strategy: str = "v4.6.4_180_50"
+    symbol: str = "BTCUSDT.P"
+    timeframe: str = "15"
+    side: str  # "LONG" or "SHORT"
+    entry_ref: float = Field(..., gt=0)
+    sl: float = Field(..., gt=0)
+    tp1: Optional[float] = Field(default=None, gt=0)
+    bar_time: Optional[int] = None
+    spread_pct: float = Field(default=0.0, ge=0)
+    volatility_pct: float = Field(default=0.0, ge=0)
+    secret: Optional[str] = None
+
+
+class ClosePositionPayload(BaseModel):
+    symbol: str = "BTCUSDT.P"
+    pnl_usdt: float
+    reason: str = "CLOSED"  # TP1, SL, TIME_STOP, REVERSE, MANUAL
+    secret: Optional[str] = None
+
+
 class BotState:
-    has_open_position: bool = False
-    last_entry_ts: float = 0.0
-    last_side: str = ""
-    consecutive_losses: int = 0
-    daily_pnl_usdt: float = 0.0
-    daily_reset_day: str = ""
-    logs: list = field(default_factory=list)
+    def __init__(self) -> None:
+        self.trading_day: str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self.has_open_position: bool = False
+        self.open_side: Optional[str] = None
+        self.open_entry_ref: Optional[float] = None
+        self.open_qty: float = 0.0
+        self.last_signal_ts: float = 0.0
+        self.last_bar_time: Optional[int] = None
+        self.consecutive_losses: int = 0
+        self.daily_pnl_usdt: float = 0.0
+        self.logs: list[dict] = []
+
+    def roll_day_if_needed(self) -> None:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if today != self.trading_day:
+            self.trading_day = today
+            self.daily_pnl_usdt = 0.0
+            self.consecutive_losses = 0
+
+    def append_log(self, item: dict) -> None:
+        self.logs.append(item)
+        if len(self.logs) > MAX_LOGS:
+            self.logs = self.logs[-MAX_LOGS:]
+
 
 state = BotState()
 
-def reset_daily_if_needed(day_str: str):
-    if state.daily_reset_day != day_str:
-        state.daily_reset_day = day_str
-        state.daily_pnl_usdt = 0.0
 
-def get_market_snapshot(symbol: str) -> dict:
+def verify_secret(provided: Optional[str]) -> None:
+    if WEBHOOK_SECRET and provided != WEBHOOK_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid webhook secret")
+
+
+def calculate_order_qty(entry_ref: float, sl: float) -> tuple[float, Optional[str]]:
+    stop_dist = abs(entry_ref - sl)
+    if stop_dist <= 0:
+        return 0.0, "INVALID_STOP_DISTANCE"
+
+    risk_budget_usdt = EQUITY_USDT * (RISK_PER_TRADE_PCT / 100.0)
+    qty_by_risk = risk_budget_usdt / stop_dist
+    max_notional_usdt = EQUITY_USDT * MAX_LEVERAGE
+    qty_by_leverage = max_notional_usdt / entry_ref
+
+    qty = round(min(qty_by_risk, qty_by_leverage), 4)
+    if qty < MIN_QTY:
+        return 0.0, "QTY_BELOW_MIN"
+    return qty, None
+
+
+@app.get("/health")
+def health() -> dict:
+    state.roll_day_if_needed()
     return {
-        "spread_pct": 0.01,
-        "tail_atr_ratio": 1.1,
+        "ok": True,
+        "dry_run": DRY_RUN,
+        "trading_day": state.trading_day,
+        "has_open_position": state.has_open_position,
+        "daily_pnl_usdt": round(state.daily_pnl_usdt, 4),
+        "consecutive_losses": state.consecutive_losses,
     }
 
-def check_entry_gates(payload: dict, snap: dict) -> tuple[bool, str]:
-    now = time.time()
-    side = payload.get("side", "")
-    entry_ref = float(payload.get("entry_ref", 0.0))
-    sl = float(payload.get("sl", 0.0))
-    tp1 = float(payload.get("tp1", 0.0))
-
-    if side not in ("LONG", "SHORT"):
-        return False, "INVALID_SIDE"
-    if entry_ref <= 0 or sl <= 0 or tp1 <= 0:
-        return False, "INVALID_PRICE_LEVELS"
-    if side == "LONG" and not (sl < entry_ref < tp1):
-        return False, "LONG_LEVEL_ORDER_MISMATCH"
-    if side == "SHORT" and not (tp1 < entry_ref < sl):
-        return False, "SHORT_LEVEL_ORDER_MISMATCH"
-
-    if state.has_open_position:
-        return False, "ALREADY_IN_POSITION"
-    if side == state.last_side and (now - state.last_entry_ts) < COOLDOWN_SECONDS:
-        return False, "COOLDOWN_ACTIVE"
-
-    if state.consecutive_losses >= MAX_CONSECUTIVE_LOSSES:
-        return False, "MAX_CONSECUTIVE_LOSSES_REACHED"
-    if state.daily_pnl_usdt <= -abs(MAX_DAILY_LOSS_USDT):
-        return False, "MAX_DAILY_LOSS_REACHED"
-
-    if snap["spread_pct"] > MAX_SPREAD_PCT:
-        return False, f"HIGH_SPREAD_{snap['spread_pct']:.4f}%"
-    if snap["tail_atr_ratio"] > MAX_TAIL_ATR_RATIO:
-        return False, f"HIGH_VOLATILITY_TAIL_{snap['tail_atr_ratio']:.2f}"
-
-    return True, "APPROVED"
-
-def calculate_qty(equity_usdt: float, price: float) -> float:
-    notional = equity_usdt * LEVERAGE * SIZE_BUF
-    return round(notional / price, 4)
-
-@app.post("/webhook/tv")
-async def receive_tv_webhook(request: Request):
-    payload = await request.json()
-    day_str = time.strftime("%Y-%m-%d", time.gmtime())
-    reset_daily_if_needed(day_str)
-
-    snap = get_market_snapshot(payload.get("symbol", "BTCUSDT.P"))
-    ok, reason = check_entry_gates(payload, snap)
-
-    current_equity = INITIAL_CAPITAL + state.daily_pnl_usdt
-    price = float(payload.get("entry_ref", 0.0))
-    qty = calculate_qty(current_equity, price) if price > 0 else 0.0
-
-    if not ok:
-        record = {"status": "BLOCKED", "reason": reason, "payload": payload}
-        state.logs.append(record)
-        print(record)
-        return record
-
-    if DRY_RUN:
-        record = {
-            "status": "DRY_RUN_APPROVED",
-            "side": payload["side"],
-            "qty": qty,
-            "sl": payload["sl"],
-            "tp1": payload["tp1"],
-        }
-        state.logs.append(record)
-        print(record)
-        return record
-
-    state.has_open_position = True
-    state.last_entry_ts = time.time()
-    state.last_side = payload["side"]
-    record = {"status": "ORDER_SENT", "side": payload["side"], "qty": qty}
-    state.logs.append(record)
-    print(record)
-    return record
 
 @app.get("/logs")
-async def get_logs():
-    return {"count": len(state.logs), "logs": state.logs}
+def get_logs() -> dict:
+    return {
+        "count": len(state.logs),
+        "state": {
+            "trading_day": state.trading_day,
+            "has_open_position": state.has_open_position,
+            "open_side": state.open_side,
+            "daily_pnl_usdt": round(state.daily_pnl_usdt, 4),
+            "consecutive_losses": state.consecutive_losses,
+            "dry_run": DRY_RUN,
+        },
+        "logs": state.logs,
+    }
+
+
+@app.post("/webhook/tv")
+def receive_tv_webhook(payload: WebhookSignal) -> dict:
+    verify_secret(payload.secret)
+    state.roll_day_if_needed()
+
+    side = payload.side.upper().strip()
+    now_ts = time.time()
+    block_reason: Optional[str] = None
+
+    if side not in {"LONG", "SHORT"}:
+        block_reason = "INVALID_SIDE"
+    elif state.has_open_position:
+        block_reason = "POSITION_ALREADY_OPEN"
+    elif state.last_bar_time is not None and payload.bar_time == state.last_bar_time:
+        block_reason = "DUPLICATE_BAR"
+    elif now_ts - state.last_signal_ts < COOLDOWN_SECONDS:
+        block_reason = "COOLDOWN_ACTIVE"
+    elif state.consecutive_losses >= MAX_CONSECUTIVE_LOSSES:
+        block_reason = "MAX_CONSECUTIVE_LOSSES_REACHED"
+    elif state.daily_pnl_usdt <= -abs(MAX_DAILY_LOSS_USDT):
+        block_reason = "MAX_DAILY_LOSS_REACHED"
+    elif payload.spread_pct > MAX_SPREAD_PCT:
+        block_reason = "SPREAD_TOO_HIGH"
+    elif payload.volatility_pct > MAX_VOLATILITY_PCT:
+        block_reason = "VOLATILITY_TOO_HIGH"
+
+    if block_reason:
+        log_entry = {
+            "status": "BLOCKED",
+            "reason": block_reason,
+            "symbol": payload.symbol,
+            "side": side,
+            "entry_ref": payload.entry_ref,
+            "daily_pnl_usdt": round(state.daily_pnl_usdt, 4),
+            "consecutive_losses": state.consecutive_losses,
+            "ts": int(now_ts),
+        }
+        state.append_log(log_entry)
+        return {"ok": False, "log": log_entry}
+
+    qty, qty_err = calculate_order_qty(payload.entry_ref, payload.sl)
+    if qty_err:
+        log_entry = {
+            "status": "BLOCKED",
+            "reason": qty_err,
+            "symbol": payload.symbol,
+            "side": side,
+            "entry_ref": payload.entry_ref,
+            "sl": payload.sl,
+            "ts": int(now_ts),
+        }
+        state.append_log(log_entry)
+        return {"ok": False, "log": log_entry}
+
+    state.last_signal_ts = now_ts
+    state.last_bar_time = payload.bar_time
+
+    if DRY_RUN:
+        # DRY_RUN 모드에서도 포지션 중복 진입 테스트를 원하면 아래 두 줄을 켜고,
+        # 연속 테스트 편의를 위해 False로 두고 싶다면 주석 처리하세요.
+        # state.has_open_position = True
+        # state.open_side = side
+        # state.open_entry_ref = payload.entry_ref
+        # state.open_qty = qty
+        status_label = "DRY_RUN_APPROVED"
+    else:
+        # 실제 거래소 주문 실행 자리 (검증 후 연동)
+        state.has_open_position = True
+        state.open_side = side
+        state.open_entry_ref = payload.entry_ref
+        state.open_qty = qty
+        status_label = "LIVE_ORDER_APPROVED"
+
+    log_entry = {
+        "status": status_label,
+        "symbol": payload.symbol,
+        "side": side,
+        "qty": qty,
+        "entry_ref": payload.entry_ref,
+        "sl": payload.sl,
+        "tp1": payload.tp1,
+        "daily_pnl_usdt": round(state.daily_pnl_usdt, 4),
+        "consecutive_losses": state.consecutive_losses,
+        "ts": int(now_ts),
+    }
+    state.append_log(log_entry)
+    return {"ok": True, "log": log_entry}
+
+
+@app.post("/position/close")
+def close_position(payload: ClosePositionPayload) -> dict:
+    verify_secret(payload.secret)
+    state.roll_day_if_needed()
+
+    state.has_open_position = False
+    state.open_side = None
+    state.open_entry_ref = None
+    state.open_qty = 0.0
+
+    state.daily_pnl_usdt += payload.pnl_usdt
+    if payload.pnl_usdt < 0:
+        state.consecutive_losses += 1
+    else:
+        state.consecutive_losses = 0
+
+    log_entry = {
+        "status": "POSITION_CLOSED",
+        "symbol": payload.symbol,
+        "pnl_usdt": round(payload.pnl_usdt, 4),
+        "reason": payload.reason,
+        "daily_pnl_usdt": round(state.daily_pnl_usdt, 4),
+        "consecutive_losses": state.consecutive_losses,
+        "has_open_position": state.has_open_position,
+        "ts": int(time.time()),
+    }
+    state.append_log(log_entry)
+    return {"ok": True, "log": log_entry}
